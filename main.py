@@ -3,12 +3,9 @@ import base64
 import json
 import os
 import re
-import uuid
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
 
-import aiofiles
 import anthropic
 from colorthief import ColorThief
 from dotenv import load_dotenv
@@ -21,19 +18,10 @@ from starlette.requests import Request
 
 load_dotenv()
 
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
-if not ANTHROPIC_API_KEY:
-    raise RuntimeError("ANTHROPIC_API_KEY not set in environment")
-
-client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-
 BASE_DIR = Path(__file__).parent
-UPLOADS_DIR = BASE_DIR / "uploads"
-UPLOADS_DIR.mkdir(exist_ok=True)
 
 app = FastAPI(title="Creative Analysis Tool")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
-app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 ALLOWED_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
@@ -65,7 +53,8 @@ STAGE2_SYSTEM = (
     "Return ONLY valid JSON — no markdown, no commentary."
 )
 
-def build_stage2_prompt(analyses: list[dict], business_context: str, goals: str) -> str:
+
+def build_stage2_prompt(analyses: list, business_context: str, goals: str) -> str:
     analyses_json = json.dumps(analyses, indent=2)
     return f"""You have analyzed the following ad creatives:
 
@@ -122,68 +111,61 @@ Only include platform_insights for platforms that appear in the ad data.
 Return ONLY the JSON object. No markdown fences, no explanation."""
 
 
+def get_client() -> anthropic.Anthropic:
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if not key:
+        raise HTTPException(
+            status_code=500,
+            detail="ANTHROPIC_API_KEY is not configured. Add it in Vercel → Settings → Environment Variables.",
+        )
+    return anthropic.Anthropic(api_key=key)
+
+
 def safe_parse_claude_json(text: str) -> dict:
-    """Strip markdown fences and parse JSON safely."""
     text = text.strip()
-    # Remove ```json ... ``` or ``` ... ``` wrappers
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
-    text = text.strip()
-    return json.loads(text)
+    return json.loads(text.strip())
 
 
 def rgb_to_hex(rgb: tuple) -> str:
     return "#{:02x}{:02x}{:02x}".format(*rgb)
 
 
-def extract_dominant_colors(file_path: str, count: int = 6) -> list[str]:
+def extract_dominant_colors(img_bytes: bytes, count: int = 6) -> list:
     try:
-        ct = ColorThief(file_path)
+        ct = ColorThief(BytesIO(img_bytes))
         if count == 1:
-            color = ct.get_color(quality=1)
-            return [rgb_to_hex(color)]
+            return [rgb_to_hex(ct.get_color(quality=1))]
         palette = ct.get_palette(color_count=count, quality=1)
         return [rgb_to_hex(c) for c in palette]
     except Exception:
         return []
 
 
-def resize_image(file_path: str, max_long_edge: int = MAX_LONG_EDGE) -> str:
-    """Resize image so its longest edge <= max_long_edge. Returns same path."""
-    with Image.open(file_path) as img:
+def process_image_bytes(img_bytes: bytes) -> tuple:
+    """Resize to MAX_LONG_EDGE, normalise mode, return (jpeg_bytes, 'image/jpeg')."""
+    with Image.open(BytesIO(img_bytes)) as img:
         w, h = img.size
-        if max(w, h) <= max_long_edge:
-            return file_path
-        scale = max_long_edge / max(w, h)
-        new_w, new_h = int(w * scale), int(h * scale)
-        img = img.resize((new_w, new_h), Image.LANCZOS)
-        # Convert RGBA/P to RGB for JPEG compatibility
-        if img.mode in ("RGBA", "P", "LA"):
+        if max(w, h) > MAX_LONG_EDGE:
+            scale = MAX_LONG_EDGE / max(w, h)
+            img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        if img.mode not in ("RGB",):
             img = img.convert("RGB")
-        img.save(file_path)
-    return file_path
+        out = BytesIO()
+        img.save(out, format="JPEG", quality=85)
+        return out.getvalue(), "image/jpeg"
 
 
-def image_to_base64(file_path: str) -> tuple[str, str]:
-    """Return (base64_data, media_type) for the image."""
-    ext = Path(file_path).suffix.lower()
-    media_map = {
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-    }
-    media_type = media_map.get(ext, "image/jpeg")
-    with open(file_path, "rb") as f:
-        data = base64.standard_b64encode(f.read()).decode("utf-8")
-    return data, media_type
-
-
-async def analyze_single_image(image_info: dict, platform: str) -> dict:
-    """Stage 1: analyze one image with Claude vision. Returns analysis dict."""
-    file_path = image_info["file_path"]
-    b64_data, media_type = image_to_base64(file_path)
+async def analyze_single_image(
+    client: anthropic.Anthropic,
+    file_bytes: bytes,
+    media_type: str,
+    filename: str,
+    platform: str,
+    dominant_colors: list,
+) -> dict:
+    b64 = base64.standard_b64encode(file_bytes).decode("utf-8")
 
     async with STAGE1_SEMAPHORE:
         loop = asyncio.get_event_loop()
@@ -202,7 +184,7 @@ async def analyze_single_image(image_info: dict, platform: str) -> dict:
                                 "source": {
                                     "type": "base64",
                                     "media_type": media_type,
-                                    "data": b64_data,
+                                    "data": b64,
                                 },
                             },
                             {
@@ -215,21 +197,20 @@ async def analyze_single_image(image_info: dict, platform: str) -> dict:
             ),
         )
 
-    raw = response.content[0].text
-    analysis = safe_parse_claude_json(raw)
-    analysis["filename"] = image_info["filename"]
+    analysis = safe_parse_claude_json(response.content[0].text)
+    analysis["filename"] = filename
     analysis["platform"] = platform
-    analysis["dominant_colors"] = image_info["dominant_colors"]
-    analysis["thumbnail_url"] = image_info["thumbnail_url"]
+    analysis["dominant_colors"] = dominant_colors
     return analysis
 
 
 async def synthesize_strategy(
-    analyses: list[dict], business_context: str, goals: str
+    client: anthropic.Anthropic,
+    analyses: list,
+    business_context: str,
+    goals: str,
 ) -> dict:
-    """Stage 2: text-only synthesis call to Claude."""
     prompt = build_stage2_prompt(analyses, business_context, goals)
-
     loop = asyncio.get_event_loop()
     response = await loop.run_in_executor(
         None,
@@ -240,9 +221,7 @@ async def synthesize_strategy(
             messages=[{"role": "user", "content": prompt}],
         ),
     )
-
-    raw = response.content[0].text
-    return safe_parse_claude_json(raw)
+    return safe_parse_claude_json(response.content[0].text)
 
 
 # ---------------------------------------------------------------------------
@@ -260,91 +239,73 @@ async def health():
     return {"status": "ok"}
 
 
-@app.post("/upload")
-async def upload(
+@app.post("/analyze")
+async def analyze(
     files: list[UploadFile] = File(...),
     platforms: list[str] = Form(...),
+    business_context: str = Form(...),
+    goals: str = Form(default=""),
 ):
-    """Accept images, validate, resize, extract colors, persist to disk."""
-    if len(files) != len(platforms):
-        raise HTTPException(
-            status_code=400,
-            detail="Number of files must match number of platforms",
-        )
-
-    results = []
-    for file, platform in zip(files, platforms):
-        if file.content_type not in ALLOWED_TYPES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported file type: {file.content_type}. Allowed: JPEG, PNG, GIF, WEBP",
-            )
-
-        ext = Path(file.filename or "image").suffix or ".jpg"
-        safe_name = f"{uuid.uuid4().hex}{ext}"
-        dest_path = UPLOADS_DIR / safe_name
-
-        contents = await file.read()
-        async with aiofiles.open(str(dest_path), "wb") as f:
-            await f.write(contents)
-
-        # Validate image and resize
-        try:
-            resize_image(str(dest_path))
-        except Exception as e:
-            dest_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail=f"Invalid image file: {e}")
-
-        dominant_colors = extract_dominant_colors(str(dest_path), count=6)
-
-        results.append(
-            {
-                "filename": file.filename,
-                "platform": platform,
-                "file_path": str(dest_path),
-                "thumbnail_url": f"/uploads/{safe_name}",
-                "dominant_colors": dominant_colors,
-                "media_type": file.content_type,
-            }
-        )
-
-    return JSONResponse(content=results)
-
-
-@app.post("/analyze")
-async def analyze(request: Request):
-    """Run two-stage Claude pipeline and return full analysis JSON."""
-    body = await request.json()
-    images: list[dict] = body.get("images", [])
-    business_context: str = body.get("business_context", "")
-    goals: str = body.get("goals", "")
-
-    if not images:
+    """Single endpoint: accept images + context, run two-stage Claude pipeline."""
+    if not files:
         raise HTTPException(status_code=400, detail="No images provided")
     if not business_context.strip():
         raise HTTPException(status_code=400, detail="Business context is required")
+    if len(files) != len(platforms):
+        raise HTTPException(status_code=400, detail="Files and platforms count mismatch")
+
+    client = get_client()
+
+    # Validate, process and extract colors for each image
+    processed = []
+    for upload, platform in zip(files, platforms):
+        if upload.content_type not in ALLOWED_TYPES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{upload.content_type}'. Use JPEG, PNG, GIF or WEBP.",
+            )
+        raw = await upload.read()
+        dominant_colors = extract_dominant_colors(raw)
+        try:
+            resized_bytes, media_type = process_image_bytes(raw)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Could not process image '{upload.filename}': {e}")
+
+        processed.append(
+            {
+                "file_bytes": resized_bytes,
+                "media_type": media_type,
+                "filename": upload.filename or "image",
+                "platform": platform,
+                "dominant_colors": dominant_colors,
+            }
+        )
 
     # Stage 1 — parallel vision analysis
     tasks = [
-        analyze_single_image(img, img["platform"])
-        for img in images
+        analyze_single_image(
+            client,
+            p["file_bytes"],
+            p["media_type"],
+            p["filename"],
+            p["platform"],
+            p["dominant_colors"],
+        )
+        for p in processed
     ]
     try:
         per_image_analyses = await asyncio.gather(*tasks)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Stage 1 analysis failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Image analysis failed: {e}")
 
     # Stage 2 — strategy synthesis
     try:
         strategy = await synthesize_strategy(
-            list(per_image_analyses), business_context, goals
+            client, list(per_image_analyses), business_context, goals
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Stage 2 synthesis failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Strategy synthesis failed: {e}")
 
     return JSONResponse(
-        content={
-            "per_image": list(per_image_analyses),
-            "strategy": strategy,
-        }
+        content={"per_image": list(per_image_analyses), "strategy": strategy}
     )

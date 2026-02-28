@@ -6,26 +6,27 @@
   "use strict";
 
   // ── DOM refs ──────────────────────────────────────────────
-  const dropZone       = document.getElementById("drop-zone");
-  const browseBtn      = document.getElementById("browse-btn");
-  const fileInput      = document.getElementById("file-input");
-  const fileList       = document.getElementById("file-list");
-  const businessCtx    = document.getElementById("business-context");
-  const goalsInput     = document.getElementById("goals");
-  const analyzeBtn     = document.getElementById("analyze-btn");
-  const backBtn        = document.getElementById("back-btn");
-  const loadingSection = document.getElementById("loading-section");
-  const loadingStatus  = document.getElementById("loading-status");
-  const uploadSection  = document.getElementById("upload-section");
-  const resultsSection = document.getElementById("results-section");
-  const toast          = document.getElementById("toast");
+  const dropZone        = document.getElementById("drop-zone");
+  const browseBtn       = document.getElementById("browse-btn");
+  const fileInput       = document.getElementById("file-input");
+  const fileList        = document.getElementById("file-list");
+  const businessCtx     = document.getElementById("business-context");
+  const goalsInput      = document.getElementById("goals");
+  const analyzeBtn      = document.getElementById("analyze-btn");
+  const backBtn         = document.getElementById("back-btn");
+  const loadingSection  = document.getElementById("loading-section");
+  const loadingStatus   = document.getElementById("loading-status");
+  const uploadSection   = document.getElementById("upload-section");
+  const resultsSection  = document.getElementById("results-section");
+  const toast           = document.getElementById("toast");
 
-  const perAdGrid        = document.getElementById("per-ad-grid");
-  const strategyContent  = document.getElementById("strategy-content");
-  const iterationsContent= document.getElementById("iterations-content");
+  const perAdGrid         = document.getElementById("per-ad-grid");
+  const strategyContent   = document.getElementById("strategy-content");
+  const iterationsContent = document.getElementById("iterations-content");
 
   // ── State ─────────────────────────────────────────────────
-  let selectedFiles = []; // { file: File, platform: string }
+  // Each entry: { file: File, platform: string, dataUrl: string|null }
+  let selectedFiles = [];
 
   // ── Drag & Drop ───────────────────────────────────────────
   dropZone.addEventListener("click", (e) => {
@@ -57,9 +58,18 @@
     const allowed = ["image/jpeg", "image/png", "image/gif", "image/webp"];
     incoming.forEach((f) => {
       if (!allowed.includes(f.type)) return;
-      // Deduplicate by name + size
       const dup = selectedFiles.find((s) => s.file.name === f.name && s.file.size === f.size);
-      if (!dup) selectedFiles.push({ file: f, platform: "TikTok" });
+      if (dup) return;
+
+      const entry = { file: f, platform: "TikTok", dataUrl: null };
+      // Read data URL for thumbnail preview
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        entry.dataUrl = e.target.result;
+        renderFileList(); // refresh thumb once loaded
+      };
+      reader.readAsDataURL(f);
+      selectedFiles.push(entry);
     });
     renderFileList();
     updateAnalyzeBtn();
@@ -71,15 +81,11 @@
       const item = document.createElement("div");
       item.className = "file-item";
 
-      // Thumbnail
       const thumb = document.createElement("img");
       thumb.className = "file-thumb";
       thumb.alt = entry.file.name;
-      const reader = new FileReader();
-      reader.onload = (e) => (thumb.src = e.target.result);
-      reader.readAsDataURL(entry.file);
+      if (entry.dataUrl) thumb.src = entry.dataUrl;
 
-      // Info column
       const info = document.createElement("div");
       info.className = "file-info";
 
@@ -91,9 +97,12 @@
       size.className = "file-size";
       size.textContent = formatBytes(entry.file.size);
 
-      // Platform selector
       const platformWrap = document.createElement("div");
       platformWrap.className = "platform-select-wrap";
+
+      const platLabel = document.createElement("label");
+      platLabel.className = "platform-label";
+      platLabel.textContent = "Platform:";
 
       const sel = document.createElement("select");
       sel.className = "platform-select";
@@ -104,13 +113,7 @@
         if (p === entry.platform) opt.selected = true;
         sel.appendChild(opt);
       });
-      sel.addEventListener("change", () => {
-        selectedFiles[idx].platform = sel.value;
-      });
-
-      const platLabel = document.createElement("label");
-      platLabel.className = "platform-label";
-      platLabel.textContent = "Platform:";
+      sel.addEventListener("change", () => { selectedFiles[idx].platform = sel.value; });
 
       platformWrap.appendChild(platLabel);
       platformWrap.appendChild(sel);
@@ -119,7 +122,6 @@
       info.appendChild(size);
       info.appendChild(platformWrap);
 
-      // Remove button
       const removeBtn = document.createElement("button");
       removeBtn.className = "remove-btn";
       removeBtn.setAttribute("aria-label", "Remove file");
@@ -145,6 +147,31 @@
 
   function updateAnalyzeBtn() {
     analyzeBtn.disabled = selectedFiles.length === 0;
+  }
+
+  // ── Client-side image compression ────────────────────────
+  // Resize to max 1568px using Canvas before sending — keeps payload < 4.5 MB
+  function compressImage(file, maxLongEdge = 1568) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const w = img.width, h = img.height;
+        const scale = Math.min(1, maxLongEdge / Math.max(w, h));
+        const canvas = document.createElement("canvas");
+        canvas.width  = Math.floor(w * scale);
+        canvas.height = Math.floor(h * scale);
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          (blob) => resolve(blob || file), // fallback to original if blob fails
+          "image/jpeg",
+          0.85
+        );
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+      img.src = url;
+    });
   }
 
   // ── Tabs ──────────────────────────────────────────────────
@@ -176,56 +203,42 @@
     if (selectedFiles.length === 0) return;
 
     showSection("loading");
-    setStatus("Uploading images…");
+    setStatus("Compressing images…");
 
-    // ── Step 1: Upload ──────────────────────────────────────
+    // Compress all images client-side before sending
+    const compressed = await Promise.all(
+      selectedFiles.map(({ file }) => compressImage(file))
+    );
+
+    setStatus("Analyzing with Claude… (this takes ~20–30 s)");
+
     const formData = new FormData();
-    selectedFiles.forEach(({ file, platform }) => {
-      formData.append("files", file);
-      formData.append("platforms", platform);
+    compressed.forEach((blob, i) => {
+      formData.append("files", blob, selectedFiles[i].file.name);
     });
-
-    let uploadedImages;
-    try {
-      const res = await fetch("/upload", { method: "POST", body: formData });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Upload failed");
-      }
-      uploadedImages = await res.json();
-    } catch (e) {
-      alert("Upload error: " + e.message);
-      showSection("upload");
-      return;
-    }
-
-    // ── Step 2: Analyze ─────────────────────────────────────
-    setStatus("Analyzing with Claude…");
-
-    const payload = {
-      images: uploadedImages,
-      business_context: businessCtx.value.trim(),
-      goals: goalsInput.value.trim(),
-    };
+    selectedFiles.forEach(({ platform }) => formData.append("platforms", platform));
+    formData.append("business_context", businessCtx.value.trim());
+    formData.append("goals", goalsInput.value.trim());
 
     let result;
     try {
-      const res = await fetch("/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      const res = await fetch("/analyze", { method: "POST", body: formData });
       if (!res.ok) {
-        const err = await res.json();
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
         throw new Error(err.detail || "Analysis failed");
       }
-      setStatus("Generating strategy…");
+      setStatus("Rendering results…");
       result = await res.json();
     } catch (e) {
-      alert("Analysis error: " + e.message);
+      alert("Error: " + e.message);
       showSection("upload");
       return;
     }
+
+    // Inject client-side data URLs as thumbnails (no server-side file serving needed)
+    result.per_image.forEach((img, i) => {
+      img.thumbnail_url = selectedFiles[i]?.dataUrl || "";
+    });
 
     renderResults(result);
     showSection("results");
@@ -256,13 +269,12 @@
 
       card.innerHTML = `
         <div class="ad-card-header">
-          <img class="ad-thumb" src="${escHtml(ad.thumbnail_url)}" alt="${escHtml(ad.filename)}" />
+          ${ad.thumbnail_url ? `<img class="ad-thumb" src="${escHtml(ad.thumbnail_url)}" alt="${escHtml(ad.filename)}" />` : ""}
           <div class="ad-card-meta">
-            <span class="platform-badge platform-${ad.platform.toLowerCase()}">${escHtml(ad.platform)}</span>
+            <span class="platform-badge platform-${(ad.platform || "").toLowerCase()}">${escHtml(ad.platform)}</span>
             <span class="mood-badge">${escHtml(ad.mood || "—")}</span>
           </div>
         </div>
-
         <div class="ad-card-body">
           <p class="ad-filename">${escHtml(ad.filename)}</p>
 
@@ -271,12 +283,10 @@
           <div class="section-mini-title">Objects Detected</div>
           <ul class="tag-list">${(ad.objects || []).map((o) => `<li class="tag">${escHtml(o)}</li>`).join("")}</ul>
 
-          ${
-            ad.text_detected && ad.text_detected.length
-              ? `<div class="section-mini-title">Text Found</div>
-                 <ul class="tag-list">${ad.text_detected.map((t) => `<li class="tag tag-text">${escHtml(t)}</li>`).join("")}</ul>`
-              : ""
-          }
+          ${ad.text_detected && ad.text_detected.length
+            ? `<div class="section-mini-title">Text Found</div>
+               <ul class="tag-list">${ad.text_detected.map((t) => `<li class="tag tag-text">${escHtml(t)}</li>`).join("")}</ul>`
+            : ""}
 
           <div class="section-mini-title">Composition</div>
           <p class="composition-notes">${escHtml(ad.composition_notes || "—")}</p>
@@ -284,11 +294,11 @@
           <div class="colors-row">
             <div class="color-group">
               <div class="section-mini-title">Dominant Colors</div>
-              <div class="swatch-row">${renderSwatches(ad.dominant_colors || [], false)}</div>
+              <div class="swatch-row">${renderSwatches(ad.dominant_colors || [])}</div>
             </div>
             <div class="color-group">
               <div class="section-mini-title">Claude Perceived</div>
-              <div class="swatch-row">${renderSwatches(ad.colors_perceived || [], false)}</div>
+              <div class="swatch-row">${renderSwatches(ad.colors_perceived || [])}</div>
             </div>
           </div>
 
@@ -307,15 +317,11 @@
     });
   }
 
-  function renderSwatches(colors, clickable = true) {
+  function renderSwatches(colors) {
     return colors
       .map((hex) => {
         const safe = escHtml(hex);
-        if (clickable) {
-          return `<button class="swatch" style="background:${safe}" title="${safe}"
-                    data-hex="${safe}" aria-label="Copy ${safe}"></button>`;
-        }
-        return `<span class="swatch" style="background:${safe}" title="${safe}"></span>`;
+        return `<button class="swatch" style="background:${safe}" title="${safe}" data-hex="${safe}" aria-label="Copy ${safe}"></button>`;
       })
       .join("");
   }
@@ -324,7 +330,6 @@
   function renderStrategy(strategy) {
     strategyContent.innerHTML = "";
 
-    // Recommended palettes
     if (strategy.recommended_palettes && strategy.recommended_palettes.length) {
       const section = makeSection("Recommended Palettes");
       const palGrid = document.createElement("div");
@@ -337,8 +342,7 @@
           <div class="palette-swatches">
             ${(pal.colors || []).map((hex) => {
               const safe = escHtml(hex);
-              return `<button class="palette-swatch" style="background:${safe}"
-                        data-hex="${safe}" title="${safe}" aria-label="Copy ${safe}">
+              return `<button class="palette-swatch" style="background:${safe}" data-hex="${safe}" title="${safe}" aria-label="Copy ${safe}">
                         <span class="swatch-hex">${safe}</span>
                       </button>`;
             }).join("")}
@@ -353,7 +357,6 @@
       strategyContent.appendChild(section);
     }
 
-    // Winning objects
     if (strategy.winning_objects && strategy.winning_objects.length) {
       const section = makeSection("Winning Visual Elements");
       const list = document.createElement("ul");
@@ -367,7 +370,6 @@
       strategyContent.appendChild(section);
     }
 
-    // Winning copy patterns
     if (strategy.winning_copy_patterns && strategy.winning_copy_patterns.length) {
       const section = makeSection("Winning Copy Patterns");
       const list = document.createElement("ul");
@@ -381,12 +383,9 @@
       strategyContent.appendChild(section);
     }
 
-    // Platform insights
     if (strategy.platform_insights) {
       const section = makeSection("Platform Insights");
-      const platforms = Object.entries(strategy.platform_insights);
-
-      platforms.forEach(([platform, insight]) => {
+      Object.entries(strategy.platform_insights).forEach(([platform, insight]) => {
         const details = document.createElement("details");
         details.className = "platform-details";
         details.open = true;
@@ -414,7 +413,6 @@
         details.appendChild(body);
         section.appendChild(details);
       });
-
       strategyContent.appendChild(section);
     }
   }
@@ -422,13 +420,11 @@
   // ── Iterations ────────────────────────────────────────────
   function renderIterations(suggestions) {
     iterationsContent.innerHTML = "";
-
     if (!suggestions || suggestions.length === 0) {
       iterationsContent.innerHTML = "<p>No iteration suggestions available.</p>";
       return;
     }
 
-    // Sort: high → medium → low
     const order = { high: 0, medium: 1, low: 2 };
     const sorted = [...suggestions].sort(
       (a, b) => (order[a.priority] ?? 3) - (order[b.priority] ?? 3)
@@ -437,7 +433,6 @@
     sorted.forEach((sug) => {
       const card = document.createElement("div");
       card.className = `iteration-card priority-${(sug.priority || "low").toLowerCase()}`;
-
       card.innerHTML = `
         <div class="iteration-header">
           <h3 class="iteration-title">${escHtml(sug.title)}</h3>
@@ -452,7 +447,6 @@
           <p class="hypothesis-text">${escHtml(sug.hypothesis)}</p>
         </div>
       `;
-
       iterationsContent.appendChild(card);
     });
   }
@@ -469,7 +463,7 @@
   }
 
   function escHtml(str) {
-    if (!str) return "";
+    if (str == null) return "";
     return String(str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
@@ -479,7 +473,7 @@
   }
 
   function showSection(which) {
-    uploadSection.classList.toggle("hidden", which !== "upload");
+    uploadSection.classList.toggle("hidden",  which !== "upload");
     loadingSection.classList.toggle("hidden", which !== "loading");
     resultsSection.classList.toggle("hidden", which !== "results");
   }
