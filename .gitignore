@@ -1,0 +1,17 @@
+# Environment
+.env
+
+# Virtual environment
+.venv/
+
+# Uploaded images (temp storage)
+uploads/*
+!uploads/.gitkeep
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# macOS
+.DS_Store

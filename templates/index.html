@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Creative Analysis Tool</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="header">
+      <div class="header-inner">
+        <h1 class="logo">Creative Analysis</h1>
+        <p class="tagline">AI-powered ad analysis &amp; creative strategy</p>
+      </div>
+    </header>
+
+    <!-- Main content -->
+    <main class="main">
+
+      <!-- ===== STATE 1: Upload Form ===== -->
+      <section id="upload-section" class="section">
+        <div class="card upload-card">
+          <h2 class="section-title">Upload Ad Screenshots</h2>
+
+          <!-- Drop zone -->
+          <div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-label="Drop zone for ad images">
+            <div class="drop-zone-inner">
+              <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path stroke-linecap="round" stroke-linejoin="round"
+                  d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
+              </svg>
+              <p class="drop-label">Drag &amp; drop ad screenshots here</p>
+              <p class="drop-sub">or <button class="link-btn" id="browse-btn">browse files</button></p>
+              <p class="drop-formats">JPEG · PNG · GIF · WEBP</p>
+            </div>
+            <input type="file" id="file-input" accept="image/jpeg,image/png,image/gif,image/webp"
+              multiple hidden />
+          </div>
+
+          <!-- File previews -->
+          <div id="file-list" class="file-list" aria-live="polite"></div>
+
+          <!-- Business context -->
+          <div class="form-group">
+            <label for="business-context" class="form-label">Business Context</label>
+            <textarea id="business-context" class="form-textarea" rows="3"
+              placeholder="Describe your brand, product, audience, and competitive landscape…"></textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="goals" class="form-label">Goals &amp; KPIs</label>
+            <textarea id="goals" class="form-textarea" rows="2"
+              placeholder="e.g. Lower CPAs, increase ROAS, drive app installs, improve CTR…"></textarea>
+          </div>
+
+          <button id="analyze-btn" class="btn btn-primary" disabled>
+            Analyze Ads
+          </button>
+        </div>
+      </section>
+
+      <!-- ===== STATE 2: Loading ===== -->
+      <section id="loading-section" class="section hidden">
+        <div class="loading-card">
+          <div class="spinner"></div>
+          <p id="loading-status" class="loading-status">Uploading images…</p>
+        </div>
+      </section>
+
+      <!-- ===== STATE 3: Results ===== -->
+      <section id="results-section" class="section hidden">
+
+        <!-- Back button -->
+        <button id="back-btn" class="btn btn-outline back-btn">← New Analysis</button>
+
+        <!-- Tabs -->
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="per-ad" role="tab" aria-selected="true">Per-Ad Analysis</button>
+          <button class="tab" data-tab="strategy" role="tab" aria-selected="false">Creative Strategy</button>
+          <button class="tab" data-tab="iterations" role="tab" aria-selected="false">Next Iterations</button>
+        </div>
+
+        <!-- Tab panels -->
+        <div id="tab-per-ad" class="tab-panel" role="tabpanel">
+          <div id="per-ad-grid" class="ad-grid"></div>
+        </div>
+
+        <div id="tab-strategy" class="tab-panel hidden" role="tabpanel">
+          <div id="strategy-content"></div>
+        </div>
+
+        <div id="tab-iterations" class="tab-panel hidden" role="tabpanel">
+          <div id="iterations-content"></div>
+        </div>
+
+      </section>
+
+    </main>
+
+    <!-- Toast for hex copy confirmation -->
+    <div id="toast" class="toast hidden" aria-live="polite">Copied!</div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
