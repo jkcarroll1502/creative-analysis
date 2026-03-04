@@ -236,7 +236,7 @@ async def index(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "api_key_set": bool(os.getenv("ANTHROPIC_API_KEY"))}
 
 
 @app.post("/analyze")
