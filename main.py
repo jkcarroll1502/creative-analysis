@@ -3,10 +3,12 @@ import base64
 import json
 import os
 import re
+import time
 from io import BytesIO
 from pathlib import Path
 
 import anthropic
+import httpx
 from colorthief import ColorThief
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -111,6 +113,18 @@ Only include platform_insights for platforms that appear in the ad data.
 Return ONLY the JSON object. No markdown fences, no explanation."""
 
 
+def _make_anthropic_client(key: str) -> anthropic.Anthropic:
+    """Create an Anthropic client with no connection keep-alive to prevent stale connection errors."""
+    return anthropic.Anthropic(
+        api_key=key,
+        http_client=httpx.Client(
+            http2=False,
+            limits=httpx.Limits(max_keepalive_connections=0, max_connections=20),
+            timeout=httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0),
+        ),
+    )
+
+
 def get_client() -> anthropic.Anthropic:
     key = os.getenv("ANTHROPIC_API_KEY")
     if not key:
@@ -118,7 +132,7 @@ def get_client() -> anthropic.Anthropic:
             status_code=500,
             detail="ANTHROPIC_API_KEY is not configured. Add it in Vercel → Settings → Environment Variables.",
         )
-    return anthropic.Anthropic(api_key=key)
+    return _make_anthropic_client(key)
 
 
 def safe_parse_claude_json(text: str) -> dict:
@@ -157,20 +171,22 @@ def process_image_bytes(img_bytes: bytes) -> tuple:
         return out.getvalue(), "image/jpeg"
 
 
-def _call_claude(client: anthropic.Anthropic, **kwargs) -> anthropic.types.Message:
-    """Call Claude with up to 3 retries on connection errors."""
+def _call_claude(api_key: str, **kwargs) -> anthropic.types.Message:
+    """Create a fresh client per call and retry up to 3 times on any error."""
+    last_exc = None
     for attempt in range(3):
         try:
+            client = _make_anthropic_client(api_key)
             return client.messages.create(**kwargs)
-        except (anthropic.APIConnectionError, anthropic.APIStatusError) as e:
-            if attempt == 2:
-                raise
-            import time
-            time.sleep(2 ** attempt)
+        except Exception as e:
+            last_exc = e
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+    raise last_exc
 
 
 async def analyze_single_image(
-    client: anthropic.Anthropic,
+    api_key: str,
     file_bytes: bytes,
     media_type: str,
     filename: str,
@@ -184,7 +200,7 @@ async def analyze_single_image(
         response = await loop.run_in_executor(
             None,
             lambda: _call_claude(
-                client,
+                api_key,
                 model="claude-sonnet-4-6",
                 max_tokens=1024,
                 system=STAGE1_SYSTEM,
@@ -218,19 +234,17 @@ async def analyze_single_image(
 
 
 async def synthesize_strategy(
-    client: anthropic.Anthropic,
+    api_key: str,
     analyses: list,
     business_context: str,
     goals: str,
 ) -> dict:
     prompt = build_stage2_prompt(analyses, business_context, goals)
-    # Use a fresh client for stage 2 to avoid stale connections from stage 1
-    fresh_client = anthropic.Anthropic(api_key=client.api_key)
     loop = asyncio.get_running_loop()
     response = await loop.run_in_executor(
         None,
         lambda: _call_claude(
-            fresh_client,
+            api_key,
             model="claude-sonnet-4-6",
             max_tokens=4096,
             system=STAGE2_SYSTEM,
@@ -270,7 +284,9 @@ async def analyze(
     if len(files) != len(platforms):
         raise HTTPException(status_code=400, detail="Files and platforms count mismatch")
 
-    client = get_client()
+    api_key = os.getenv("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY is not configured.")
 
     # Validate, process and extract colors for each image
     processed = []
@@ -297,10 +313,10 @@ async def analyze(
             }
         )
 
-    # Stage 1 — parallel vision analysis
+    # Stage 1 — parallel vision analysis (each call gets its own fresh client)
     tasks = [
         analyze_single_image(
-            client,
+            api_key,
             p["file_bytes"],
             p["media_type"],
             p["filename"],
@@ -314,10 +330,10 @@ async def analyze(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Image analysis failed: {e}")
 
-    # Stage 2 — strategy synthesis
+    # Stage 2 — strategy synthesis (fresh client, independent of stage 1)
     try:
         strategy = await synthesize_strategy(
-            client, list(per_image_analyses), business_context, goals
+            api_key, list(per_image_analyses), business_context, goals
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Strategy synthesis failed: {e}")
