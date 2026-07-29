@@ -157,6 +157,18 @@ def process_image_bytes(img_bytes: bytes) -> tuple:
         return out.getvalue(), "image/jpeg"
 
 
+def _call_claude(client: anthropic.Anthropic, **kwargs) -> anthropic.types.Message:
+    """Call Claude with up to 3 retries on connection errors."""
+    for attempt in range(3):
+        try:
+            return client.messages.create(**kwargs)
+        except (anthropic.APIConnectionError, anthropic.APIStatusError) as e:
+            if attempt == 2:
+                raise
+            import time
+            time.sleep(2 ** attempt)
+
+
 async def analyze_single_image(
     client: anthropic.Anthropic,
     file_bytes: bytes,
@@ -168,10 +180,11 @@ async def analyze_single_image(
     b64 = base64.standard_b64encode(file_bytes).decode("utf-8")
 
     async with STAGE1_SEMAPHORE:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         response = await loop.run_in_executor(
             None,
-            lambda: client.messages.create(
+            lambda: _call_claude(
+                client,
                 model="claude-sonnet-4-6",
                 max_tokens=1024,
                 system=STAGE1_SYSTEM,
@@ -211,10 +224,13 @@ async def synthesize_strategy(
     goals: str,
 ) -> dict:
     prompt = build_stage2_prompt(analyses, business_context, goals)
-    loop = asyncio.get_event_loop()
+    # Use a fresh client for stage 2 to avoid stale connections from stage 1
+    fresh_client = anthropic.Anthropic(api_key=client.api_key)
+    loop = asyncio.get_running_loop()
     response = await loop.run_in_executor(
         None,
-        lambda: client.messages.create(
+        lambda: _call_claude(
+            fresh_client,
             model="claude-sonnet-4-6",
             max_tokens=4096,
             system=STAGE2_SYSTEM,
